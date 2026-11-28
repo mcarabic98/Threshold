@@ -63,6 +63,15 @@ public:
   bool readCamera(const mem::Process& p, CameraSnapshot& out);
   bool readEntities(const mem::Process& p, std::vector<EspEntity>& out,
                     const double origin[3], double maxDist);
+  // Local player object address (0 when absent / main menu).
+  uint64_t playerInstance(const mem::Process& p);
+  // GameRenderer object address (0 when absent).
+  uint64_t gameRendererInstance(const mem::Process& p);
+  // All instance double fields of the GameRenderer object (offset, value).
+  // fov-affecting state (fov-effect modifiers, spyglass/zoom factors) lives
+  // there with a 1.0 baseline - renderers multiply by deviations from the
+  // baseline to mirror any fov change the game applies.
+  std::vector<std::pair<int64_t, double>> gameRendererDoubles(const mem::Process& p);
   // Tick-interpolation phase in [0, 1]: fraction of the current 50 ms tick
   // elapsed, estimated from observed entity position changes. Renderers use
   // it exactly like the game's partialTick.
@@ -70,12 +79,29 @@ public:
   // InstanceKlass* captured by the last scan for a probe class name
   // (registered as a scan target), 0 when absent.
   uint64_t probeKlass(const std::string& name) const;
-  // Find an InstanceKlass by name through the constant pools of host classes
-  // (resolved Class entries hold the Klass*). Used for classes with no heap
-  // instances (static-only mod state), which the object scan cannot see.
+  // Find an InstanceKlass by name through the constant pools of host classes.
+  // Resolved class entries hold the Klass* directly (with possible tag bits)
+  // or resolve through the pool's _resolved_references, where the reference
+  // for CONSTANT_Class is the java mirror itself. Used for classes with no
+  // heap instances (static-only mod state), invisible to the object scan.
+  struct KlassMirror {
+    uint64_t klass = 0;
+    uint64_t mirror = 0;
+  };
+  KlassMirror findKlassAndMirrorByCP(const mem::Process& p, const std::vector<uint64_t>& hosts,
+                                     const std::string& name);
   uint64_t findKlassByCP(const mem::Process& p, const std::vector<uint64_t>& hosts,
                          const std::string& name);
-  // Static primitive fields live in the java mirror: read one double/long.
+  // Find the java mirror (java/lang/Class instance) of a klass without
+  // VMStructs support for _java_mirror: scan the klass structure for a heap
+  // pointer whose java_lang_Class::_klass_offset slot resolves back to the
+  // same klass (name-validated).
+  uint64_t findMirror(const mem::Process& p, uint64_t klass, const std::string& klassName);
+  // Static primitive fields live in the java mirror: read one double.
+  // Overloads: mirror pre-resolved (findMirror), or klass (mirror located
+  // automatically).
+  bool readStaticDoubleAt(const mem::Process& p, uint64_t mirror, uint64_t klass,
+                          const std::string& name, double* out);
   bool readStaticDouble(const mem::Process& p, uint64_t klass, const std::string& name,
                         double* out);
   float readFov(const mem::Process& p);       // degrees, 70 fallback (heap chain)
@@ -144,6 +170,7 @@ private:
   std::map<uint64_t, EntTick> entTick_;
   std::chrono::steady_clock::time_point lastTickChange_{};
   std::map<std::string, uint64_t> probeKlass_; // from scan.targetKlass
+  uint64_t heapLo_ = 0, heapHi_ = 0;           // reserved heap range
   int64_t offFovOpt_ = -1;                          // fov OptionInstance inside Options
   int64_t offOptValue_ = -1;                        // OptionInstance.value (Object)
   int64_t doubleValue_ = -1;                        // java/lang/Double.value (D)
@@ -151,7 +178,7 @@ private:
   std::string gameVersion_;                         // MC version from window title
 
   // heap oop decode
-  bool narrowOops_ = true;
+  bool narrowOops_ = false; // set by init once the heap-oop decode is derived
   uint64_t oopBase_ = 0;
   int oopShift_ = 0;
   std::map<uint64_t, std::vector<jvm::FieldDesc>> fieldCache_;

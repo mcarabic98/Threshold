@@ -56,7 +56,7 @@ EspModule::EspModule()
   addBool("players", "Игроки", true);
   addBool("items", "Предметы", false);
   addBool("misc", "Прочее", false);
-  addBool("selfbox", "Свой бокс", false);
+  addBool("selfbox", "Свой бокс", true);
 }
 
 void EspModule::update(const ModuleContext& ctx) {
@@ -83,7 +83,7 @@ void EspModule::update(const ModuleContext& ctx) {
                                      ddz = mz - cam.pos[2];
                               double dst = std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
                               if (dst > maxDist) return true;
-                              if (e.self && !boolVal("selfbox", false)) return true;
+                              if (e.self && !boolVal("selfbox", true)) return true;
                               switch (e.category) {
                                 case (int)mc::EntCat::Mob: return !showMobs;
                                 case (int)mc::EntCat::Player: return !showPlayers;
@@ -148,13 +148,33 @@ void EspModule::update(const ModuleContext& ctx) {
     double dx = e.rendered[0] - e.cur[0];
     double dy = e.rendered[1] - e.cur[1];
     double dz = e.rendered[2] - e.cur[2];
+    double bmin[3] = {e.bbMin[0], e.bbMin[1], e.bbMin[2]};
+    double bmax[3] = {e.bbMax[0], e.bbMax[1], e.bbMax[2]};
+    if (e.self) {
+      // The self box must sit on the RENDERED player, not the heap snapshot:
+      // the camera follows the render exactly, so in first person anchor the
+      // box to the camera (eye at 1.62 of a 1.8-high, 0.6-wide body). In third
+      // person the camera separates from the player - use the heap position.
+      double dpx = cam.pos[0] - e.cur[0], dpy = cam.pos[1] - e.cur[1],
+             dpz = cam.pos[2] - e.cur[2];
+      if (dpx * dpx + dpy * dpy + dpz * dpz < 4.0) {
+        dx = dy = dz = 0;
+        double feet = cam.pos[1] - 1.62;
+        bmin[0] = cam.pos[0] - 0.3;
+        bmin[1] = feet;
+        bmin[2] = cam.pos[2] - 0.3;
+        bmax[0] = cam.pos[0] + 0.3;
+        bmax[1] = feet + 1.8;
+        bmax[2] = cam.pos[2] + 0.3;
+      }
+    }
     // project the 8 AABB corners, shifted by the interpolation delta
     ImVec2 minS(1e9f, 1e9f), maxS(-1e9f, -1e9f);
     int okCount = 0;
     for (int c = 0; c < 8; ++c) {
-      double cx = ((c & 1) ? e.bbMax[0] : e.bbMin[0]) + dx;
-      double cy = ((c & 2) ? e.bbMax[1] : e.bbMin[1]) + dy;
-      double cz = ((c & 4) ? e.bbMax[2] : e.bbMin[2]) + dz;
+      double cx = ((c & 1) ? bmax[0] : bmin[0]) + dx;
+      double cy = ((c & 2) ? bmax[1] : bmin[1]) + dy;
+      double cz = ((c & 4) ? bmax[2] : bmin[2]) + dz;
       ImVec2 s;
       if (projectPoint(view, proj, cx, cy, cz, w, h, &s)) {
         ++okCount;

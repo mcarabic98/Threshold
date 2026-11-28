@@ -109,6 +109,15 @@ bool GameModel::init(const mem::Process& p, jvm::JvmRuntime& rt, jvm::KlassReade
   if (it == scan.targetAddrs.end() || it->second.empty()) return false;
   mcInstance_ = it->second.front();
 
+  // Make helpers usable even when the model does not fully validate (main
+  // menu: the player oop does not exist yet).
+  p_ = &p;
+  rt_ = &rt;
+  kr_ = &kr;
+  heapLo_ = heapLo;
+  heapHi_ = heapHi;
+  probeKlass_ = scan.targetKlass;
+
   const JvmEnv& env = rt.env();
 
   // Minecraft instance -> klass -> field table -> player offset.
@@ -124,20 +133,9 @@ bool GameModel::init(const mem::Process& p, jvm::JvmRuntime& rt, jvm::KlassReade
   }
   offPlayer_ = *playerOff;
 
-  // Read the player oop and derive the heap-oop decode from it: the decoded
-  // object's klass id must equal the klass id of a known player instance.
-  auto knownIt = scan.targetAddrs.find(*playerClass);
-  uint32_t expectedKlassId = 0;
-  if (knownIt != scan.targetAddrs.end() && !knownIt->second.empty()) {
-    if (auto kid = p.read<uint32_t>(knownIt->second.front() + 8)) expectedKlassId = *kid;
-  }
-
-  auto rawOop = p.read<uint32_t>((uintptr_t)(mcInstance_ + offPlayer_));
-  if (!rawOop || *rawOop == 0) {
-    spdlog::warn("model: player oop is null (main menu?)");
-    return false;
-  }
-
+  // Derive the heap-oop decode from the gameRenderer field anchor: unlike the
+  // player, GameRenderer exists at the main menu, so the decode (and the CP
+  // walkers that depend on decodeOop) work before the world is entered.
   struct Hypo {
     uint64_t base;
     int shift;
@@ -146,23 +144,68 @@ bool GameModel::init(const mem::Process& p, jvm::JvmRuntime& rt, jvm::KlassReade
   if (env.compressedOops && (env.narrowOopBase != 0 || env.narrowOopShift != 0))
     hypos.insert(hypos.begin(), {env.narrowOopBase, env.narrowOopShift});
 
-  uint64_t playerObj = 0;
-  for (auto& h : hypos) {
-    uint64_t addr = h.base + ((uint64_t)*rawOop << h.shift);
-    if (heapLo && (addr < heapLo || addr >= heapHi)) continue;
-    auto kid = p.read<uint32_t>(addr + 8);
-    if (!kid || (expectedKlassId && *kid != expectedKlassId)) continue;
-    playerObj = addr;
-    rt.setNarrowOop(h.base, h.shift);
-    narrowOops_ = true;
-    oopBase_ = h.base;
-    oopShift_ = h.shift;
-    spdlog::info("model: heap oop decode base={} shift={} (player @ {})", util::hex(h.base),
-                 h.shift, util::hex(playerObj));
-    break;
+  auto grName = map.className("gameRenderer");
+  std::string grDesc = grName ? "L" + *grName + ";" : std::string();
+  auto grRule = map.field("gameRenderer");
+  std::string grRuleType = grRule && !grRule->type.empty() ? grRule->type : grDesc;
+  auto grOff = fieldOffset(mcFields, grRule ? grRule->name : std::string(), grRuleType);
+  if (!grOff && !grDesc.empty()) grOff = fieldOffset(mcFields, {}, grDesc);
+  offGameRenderer_ = grOff.value_or(-1);
+
+  auto klassNameOf = [&](uint64_t obj) -> std::string {
+    auto kid = p.read<uint32_t>(obj + 8);
+    if (!kid) return {};
+    uint64_t kk = env.compressedKlasses
+                      ? env.narrowKlassBase + ((uint64_t)*kid << env.narrowKlassShift)
+                      : (uint64_t)*kid;
+    auto nmSym = p.read<uint64_t>((uintptr_t)(kk + env.offKlassName));
+    return nmSym && *nmSym ? rt.readSymbol(p, *nmSym).value_or(std::string()) : std::string();
+  };
+
+  bool decodeSet = narrowOops_;
+  if (!decodeSet && grOff) {
+    if (auto grRaw = p.read<uint32_t>((uintptr_t)(mcInstance_ + (uint64_t)*grOff));
+        grRaw && *grRaw) {
+      for (auto& h : hypos) {
+        uint64_t addr = h.base + ((uint64_t)*grRaw << h.shift);
+        bool inHeap = !heapLo || (addr >= heapLo && addr < heapHi);
+        std::string nm = inHeap ? klassNameOf(addr) : std::string();
+        spdlog::debug("model: gr-anchor hypo base=0x{:X} shift={} addr={} name='{}'", h.base,
+                      h.shift, util::hex(addr), nm);
+        if (inHeap && nm == (grName ? *grName : std::string())) {
+          rt.setNarrowOop(h.base, h.shift);
+          narrowOops_ = true;
+          oopBase_ = h.base;
+          oopShift_ = h.shift;
+          spdlog::info("model: heap oop decode base={} shift={} (gameRenderer @ {})",
+                       util::hex(h.base), h.shift, util::hex(addr));
+          decodeSet = true;
+          break;
+        }
+      }
+      if (!decodeSet)
+        spdlog::warn("model: gr-anchor failed (raw=0x{:X}, grName='{}')", *grRaw,
+                     grName ? *grName : "");
+    } else {
+      spdlog::debug("model: gr-anchor: gameRenderer oop is null");
+    }
+  } else if (!decodeSet) {
+    spdlog::debug("model: gr-anchor: gameRenderer offset not found");
+  }
+
+  auto rawOop = p.read<uint32_t>((uintptr_t)(mcInstance_ + offPlayer_));
+  if (!rawOop || *rawOop == 0) {
+    spdlog::warn("model: player oop is null (main menu?)");
+    return false;
+  }
+
+  uint64_t playerObj = decodeOop(*rawOop);
+  if (heapLo && (playerObj < heapLo || playerObj >= heapHi)) {
+    spdlog::warn("model: player oop decode out of heap range (raw=0x{:X})", *rawOop);
+    return false;
   }
   if (!playerObj) {
-    spdlog::warn("model: no heap-oop hypothesis matched (raw=0x{:X})", *rawOop);
+    spdlog::warn("model: player oop is null (main menu?)");
     return false;
   }
 
@@ -228,6 +271,8 @@ bool GameModel::init(const mem::Process& p, jvm::JvmRuntime& rt, jvm::KlassReade
   // Klass addresses captured by the scan for probe names (mod state classes
   // like ok_zoomer's Zoom) — used by readStaticDouble consumers.
   probeKlass_ = scan.targetKlass;
+  heapLo_ = heapLo;
+  heapHi_ = heapHi;
 
   valid_ = true;
   p_ = &p;
@@ -1123,11 +1168,45 @@ bool GameModel::readEntities(const mem::Process& p, std::vector<EspEntity>& out,
   return !out.empty();
 }
 
+uint64_t GameModel::playerInstance(const mem::Process& p) {
+  if (!valid_ || offPlayer_ < 0) return 0;
+  if (auto raw = p.read<uint32_t>((uintptr_t)(mcInstance_ + (uint64_t)offPlayer_));
+      raw && *raw)
+    return decodeOop(*raw);
+  return 0;
+}
+
+uint64_t GameModel::gameRendererInstance(const mem::Process& p) {
+  if (!valid_ || offGameRenderer_ < 0) return 0;
+  if (auto raw = p.read<uint32_t>((uintptr_t)(mcInstance_ + (uint64_t)offGameRenderer_));
+      raw && *raw)
+    return decodeOop(*raw);
+  return 0;
+}
+
 double GameModel::tickPartial() const {
   double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - lastTickChange_)
                  .count() /
              0.05;
   return std::clamp(t, 0.0, 1.0);
+}
+
+// All instance double fields of the GameRenderer object. fov-affecting state
+// (the vanilla fov-effect modifier pair and zoom factors left there by mods)
+// carries a 1.0 baseline; renderers multiply the base fov by the ratio of
+// each field against its baseline to mirror whatever the game applies.
+std::vector<std::pair<int64_t, double>> GameModel::gameRendererDoubles(
+    const mem::Process& p) {
+  std::vector<std::pair<int64_t, double>> out;
+  uint64_t gr = gameRendererInstance(p);
+  if (!gr) return out;
+  uint64_t grKlass = klassOf(p, gr);
+  for (auto& f : fields(p, *rt_, *kr_, grKlass)) {
+    if (f.isStatic || f.descriptor != "D") continue;
+    if (auto v = p.read<double>((uintptr_t)(gr + (uint64_t)f.offset)))
+      out.emplace_back((int64_t)f.offset, *v);
+  }
+  return out;
 }
 
 uint64_t GameModel::probeKlass(const std::string& name) const {
@@ -1141,61 +1220,191 @@ uint64_t GameModel::probeKlass(const std::string& name) const {
 // instances (static-only mod state classes).
 uint64_t GameModel::findKlassByCP(const mem::Process& p, const std::vector<uint64_t>& hosts,
                                   const std::string& name) {
-  if (!rt_) return 0;
+  return findKlassAndMirrorByCP(p, hosts, name).klass;
+}
+
+GameModel::KlassMirror GameModel::findKlassAndMirrorByCP(
+    const mem::Process& p, const std::vector<uint64_t>& hosts, const std::string& name) {
+  if (!rt_) return {};
   auto& st = rt_->structs();
   const JvmEnv& env = rt_->env();
   auto cOff = st.field("InstanceKlass", "_constants");
-  if (!cOff) return 0;
-  // CP length via VMStructs when described; otherwise a safe bound (entries
-  // beyond the real length fail the plausibility checks below).
+  if (!cOff) return {};
+  // CP length via VMStructs when described; otherwise a generous bound (big
+  // classes like GameRenderer have >1000 entries). Entries past the real
+  // length fail the plausibility checks below.
   int64_t cpLenOff = st.field("ConstantPool", "_length").value_or(-1);
+  auto rrOff = st.field("ConstantPool", "_resolved_references");
+  auto kOffAddr = st.staticDatum("java_lang_Class", "_klass_offset");
+
+  // klass from a mirror via java_lang_Class::_klass_offset (OopHandle slot,
+  // possibly double-indirected); validated by klass name.
+  auto klassFromMirror = [&](uint64_t mirror) -> uint64_t {
+    if (!mirror || !kOffAddr) return 0;
+    auto kOff = p.read<int32_t>((uintptr_t)*kOffAddr);
+    if (!kOff || *kOff < 0 || *kOff > 4096) return 0;
+    auto h = p.read<uint64_t>((uintptr_t)(mirror + (uint64_t)*kOff));
+    if (!h || !*h) return 0;
+    uint64_t deref = 0;
+    if (auto d = p.read<uint64_t>((uintptr_t)*h)) deref = *d;
+    for (uint64_t kcand : {deref, *h}) {
+      if (kcand < 0x10000) continue;
+      auto lh = p.read<uint32_t>((uintptr_t)(kcand + (uint64_t)env.offKlassLayoutHelper));
+      if (!lh || !*lh || *lh < 16 || *lh > (1u << 26)) continue;
+      auto sym = p.read<uint64_t>((uintptr_t)(kcand + (uint64_t)env.offKlassName));
+      if (!sym || !*sym) continue;
+      auto nm = rt_->readSymbol(p, *sym);
+      if (nm && *nm == name) return kcand;
+    }
+    return 0;
+  };
+
+  // A CP entry may hold the Klass* raw (8-aligned) or with low-bit tags
+  // (JDK 17 resolved-class encoding carries flag bits) - try both decodes.
+  auto klassNameAt = [&](uint64_t v, std::string* nmOut) -> bool {
+    if (v < 0x10000) return false;
+    auto lh = p.read<uint32_t>((uintptr_t)(v + (uint64_t)env.offKlassLayoutHelper));
+    if (!lh || !*lh || *lh < 16 || *lh > (1u << 26)) return false;
+    if (env.offKlassName < 0) return false;
+    auto sym = p.read<uint64_t>((uintptr_t)(v + (uint64_t)env.offKlassName));
+    if (!sym || !*sym) return false;
+    auto nm = rt_->readSymbol(p, *sym);
+    if (!nm || nm->empty()) return false;
+    if (nmOut) *nmOut = *nm;
+    return true;
+  };
 
   for (uint64_t host : hosts) {
     if (!host) continue;
     auto cpv = p.read<uint64_t>((uintptr_t)(host + (uint64_t)*cOff));
     if (!cpv || !*cpv) continue;
     uint64_t cp = *cpv;
-    size_t n = 1024;
+    size_t n = 8192;
     if (cpLenOff >= 0) {
       auto l = p.read<uint32_t>((uintptr_t)(cp + (uint64_t)cpLenOff));
-      if (l && *l) n = std::min<size_t>(*l, 4096);
+      if (l && *l) n = std::min<size_t>(*l, 16384);
     }
+    // resolved references array (holds the mirror of each resolved class)
+    uint64_t rrArr = 0;
+    if (rrOff) {
+      if (auto r = p.read<uint64_t>((uintptr_t)(cp + (uint64_t)*rrOff))) rrArr = *r;
+    }
+    constexpr bool rrIsNarrow = true; // objArray elements are compressed oops (u32)
+
     for (size_t i = 0; i < n; ++i) {
       auto e = p.read<uint64_t>((uintptr_t)(cp + 80 + i * 8));
       if (!e || *e < 0x10000) continue;
       uint64_t v = *e;
-      // resolved klass pointers are 8-aligned; tags/index encodings are not
-      if (v & 0x7) continue;
-      auto lh = p.read<uint32_t>((uintptr_t)(v + (uint64_t)env.offKlassLayoutHelper));
-      if (!lh || !*lh || *lh < 16 || *lh > (1u << 26)) continue;
-      if (env.offKlassName < 0) continue;
-      auto sym = p.read<uint64_t>((uintptr_t)(v + (uint64_t)env.offKlassName));
-      if (!sym || !*sym) continue;
-      auto nm = rt_->readSymbol(p, *sym);
-      if (nm && *nm == name) return v;
+
+      std::string nm;
+      // direct klass pointer encodings
+      for (uint64_t cand : {v, v & ~0xFULL, v & ~0x3ULL}) {
+        if (klassNameAt(cand, &nm)) {
+          if (nm == name) {
+            spdlog::debug("cp: direct klass hit at [{}] -> {}", i, nm);
+            return {cand, 0};
+          }
+          break; // valid klass but not the target - next entry
+        }
+      }
+
+      // unresolved class encoding: (name_index << 16) | tag(64) - the resolved
+      // klass lives in the pool's _resolved_references at the same index; the
+      // resolved reference for CONSTANT_Class is the java mirror itself.
+      if ((v & 0xFFFF) == 64 && rrArr) {
+        uint32_t nameIdx = (uint32_t)(v >> 16);
+        auto sym = p.read<uint64_t>((uintptr_t)(cp + 80 + (uint64_t)(nameIdx - 1) * 8));
+        if (sym && *sym) {
+          auto nm2 = rt_->readSymbol(p, *sym);
+          if (nm2 && *nm2 == name) {
+            uint64_t elem = rrArr + 16 + (uint64_t)i * (rrIsNarrow ? 4 : 8);
+            auto raw = p.read<uint32_t>(elem);
+            if (raw && *raw) {
+              uint64_t mirror = decodeOop(*raw);
+              if (uint64_t k = klassFromMirror(mirror)) return {k, mirror};
+            }
+          }
+        }
+      }
+    }
+  }
+  return {};
+}
+
+// Find the java mirror of a klass. JDK 17 dropped InstanceKlass::_java_mirror
+// from VMStructs, so the mirror is located by scanning the klass structure for
+// a heap pointer and validating the java_lang_Class::_klass_offset slot back
+// to the same klass by name (OopHandle may be direct or one-level indirect).
+uint64_t GameModel::findMirror(const mem::Process& p, uint64_t klass,
+                               const std::string& klassName) {
+  if (!klass || !rt_ || !kr_ || !heapLo_) return 0;
+  const JvmEnv& env = rt_->env();
+  if (env.offKlassName < 0) return 0;
+
+  // java_lang_Class::_klass_offset: static datum holds the address of an int
+  // whose value is the mirror-field offset storing the klass OopHandle.
+  auto kOffAddr = rt_->structs().staticDatum("java_lang_Class", "_klass_offset");
+  if (!kOffAddr) return 0;
+  auto kOff = p.read<int32_t>((uintptr_t)*kOffAddr);
+  if (!kOff || *kOff < 0 || *kOff > 4096) return 0;
+
+  auto nameAt = [&](uint64_t kcand) -> bool {
+    auto lh = p.read<uint32_t>((uintptr_t)(kcand + (uint64_t)env.offKlassLayoutHelper));
+    if (!lh || !*lh || *lh < 16 || *lh > (1u << 26)) return false;
+    auto sym = p.read<uint64_t>((uintptr_t)(kcand + (uint64_t)env.offKlassName));
+    if (!sym || !*sym) return false;
+    auto nm = rt_->readSymbol(p, *sym);
+    return nm && *nm == klassName;
+  };
+
+  const int64_t kOffVal = *kOff;
+  for (int64_t off = 0; off < 0x400; off += 8) {
+    auto c = p.read<uint64_t>((uintptr_t)(klass + (uint64_t)off));
+    if (!c || *c < heapLo_ || *c >= heapHi_) continue;
+    // candidate mirror: its _klass_offset slot must resolve to the klass.
+    // The slot holds an OopHandle (a slot address); the klass is behind one
+    // dereference - try both encodings to be safe.
+    auto h = p.read<uint64_t>((uintptr_t)(*c + (uint64_t)kOffVal));
+    if (!h || !*h) continue;
+    uint64_t deref = 0;
+    if (auto d = p.read<uint64_t>((uintptr_t)*h)) deref = *d;
+    for (uint64_t kcand : {deref, *h}) {
+      if (kcand < 0x10000) continue;
+      if (nameAt(kcand)) return *c;
     }
   }
   return 0;
+}
+
+bool GameModel::readStaticDoubleAt(const mem::Process& p, uint64_t mirror, uint64_t klass,
+                                   const std::string& name, double* out) {
+  if (!mirror || !klass || !rt_ || !kr_) return false;
+  std::vector<jvm::FieldDesc> fs;
+  std::string err;
+  if (!kr_->readFields(p, *rt_, klass, fs, &err)) return false;
+  for (auto& f : fs) {
+    if (!f.isStatic || f.name != name) continue;
+    if (auto v = p.read<double>((uintptr_t)(mirror + (uint64_t)f.offset))) {
+      *out = *v;
+      return true;
+    }
+  }
+  return false;
 }
 
 bool GameModel::readStaticDouble(const mem::Process& p, uint64_t klass, const std::string& name,
                                  double* out) {
   if (!klass || !rt_ || !kr_) return false;
   const JvmEnv& env = rt_->env();
-  if (env.offKlassMirror < 0) return false;
-  auto mirror = p.read<uint64_t>((uintptr_t)(klass + (uint64_t)env.offKlassMirror));
-  if (!mirror || !*mirror) return false;
-  std::vector<jvm::FieldDesc> fs;
-  std::string err;
-  if (!kr_->readFields(p, *rt_, klass, fs, &err)) return false;
-  for (auto& f : fs) {
-    if (!f.isStatic || f.name != name) continue;
-    if (auto v = p.read<double>((uintptr_t)(*mirror + (uint64_t)f.offset))) {
-      *out = *v;
-      return true;
-    }
+  uint64_t mirror = 0;
+  if (env.offKlassMirror >= 0) {
+    if (auto m = p.read<uint64_t>((uintptr_t)(klass + (uint64_t)env.offKlassMirror)))
+      mirror = *m;
+  } else {
+    std::string kn = klassName(p, klass);
+    mirror = findMirror(p, klass, kn);
   }
-  return false;
+  return readStaticDoubleAt(p, mirror, klass, name, out);
 }
 
 float GameModel::readFovFromFile(const mem::Process& p) {

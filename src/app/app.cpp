@@ -248,6 +248,18 @@ bool App::initModelFromScan() {
   bool ok = model_.init(proc_, jvm_, klassReader_, lastHeap_, heap_.heapStart(), heap_.heapEnd(),
                         mapping_);
   if (ok) autoRescans_ = 0;
+
+  // One-shot CP-encoding diagnostic: once the Minecraft klass is known, try
+  // to locate the RenderSystem state through its constant pool (works at the
+  // main menu too - GameRenderer/Minecraft reference it there).
+  static bool cpDiagDone = false;
+  if (!cpDiagDone && mcKlass_) {
+    cpDiagDone = true;
+    auto km = model_.findKlassAndMirrorByCP(proc_, {mcKlass_},
+                                            "com/mojang/blaze3d/systems/RenderSystem");
+    spdlog::info("cp diag: RenderSystem klass={} mirror={}", util::hex(km.klass),
+                 util::hex(km.mirror));
+  }
   return ok;
 }
 

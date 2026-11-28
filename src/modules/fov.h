@@ -1,4 +1,6 @@
 #pragma once
+#include <map>
+
 #include "modules/module.h"
 
 namespace mods {
@@ -22,9 +24,17 @@ public:
 
 private:
   float effectiveFov_ = 70.f;
-  float cachedFov_ = 70.f;
-  double zoomDivisor_ = 1.0; // animated fov divisor from a zoom mod (1 = none)
+  float cachedFov_ = 70.f; // base fov (options.txt / heap chain)
+  // GameRenderer double tracking: fields with a 1.0 baseline whose value
+  // deviates are fov modifiers applied by the game (spyglass, effects, zoom).
+  uint64_t grAddr_ = 0;
+  std::map<int64_t, double> grBaseline_;
+  // OkZoomer state (klass via CP walk, mirror via the _klass_offset scan).
+  uint64_t zoomKlass_ = 0;
+  uint64_t zoomMirror_ = 0;
+  double zoomDivisor_ = 1.0;
   std::chrono::steady_clock::time_point lastFovRead_{};
+  std::chrono::steady_clock::time_point lastZoomDiag_{};
 };
 
 } // namespace mods
